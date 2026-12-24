@@ -15,7 +15,7 @@ RTL-SDR to receive through, served from the Meshpoint at the antenna.
 - [Who can connect](#who-can-connect)
 - [Connecting your SDR software](#connecting-your-sdr-software)
 - [The spectrum waterfall](#the-spectrum-waterfall)
-- [Antenna power (bias tee)](#antenna-power-bias-tee)
+- [Antenna power (not supported)](#antenna-power-bias-tee)
 - [Unattended serving and sharing the dongle](#unattended-serving-and-sharing-the-dongle)
 - [Troubleshooting](#troubleshooting)
 - [Reference](#reference)
@@ -33,7 +33,7 @@ What you get:
   anyone on the local network.
 - **A live spectrum waterfall** on the tab, covering the full bandwidth your SDR program has set, with
   frequency labels that follow every retune.
-- **Antenna power (bias tee)** for an LNA or active antenna, offered only on dongles known to support it.
+- **Antenna power (bias tee)** is not supported — power an LNA or active antenna externally (see below).
 - **Idle stop**, so a forgotten server releases the dongle after 10 minutes.
 
 `rtl_tcp` has no password and no encryption. Where the server listens is the only protection, so read
@@ -45,7 +45,7 @@ The plugin runs `rtl_tcp` from the `rtl-sdr` package, listening only on a privat
 device. The plugin itself is `rtl_tcp`'s one client. It relays between `rtl_tcp` and your SDR program on
 the address you chose, passing your program's commands up and the I/Q stream down. Along the way it notes
 every frequency and sample-rate change, takes short samples of the stream for the tab's waterfall, and
-blocks bias-tee commands on dongles that should not receive them.
+blocks a client's bias-tee command so antenna power is never switched on.
 
 ```mermaid
 flowchart LR
@@ -74,7 +74,7 @@ You need an RTL2832U-based dongle, the `rtl-sdr` package, the RTL-SDR host plugi
 | --- | --- |
 | Dongle | Any RTL2832U dongle the rtl-sdr library drives: generic RTL2832U/RTL2838 sticks, NooElec NESDR, RTL-SDR Blog V3 and V4, with R820T/R820T2, R828D, E4000, FC0012/FC0013 or FC2580 tuners. Tested with an RTL-SDR Blog V4 |
 | Not supported | Other SDR families (Airspy, HackRF, SDRplay, PlutoSDR): `rtl_tcp` cannot drive them |
-| Package | `rtl-sdr`, which provides `rtl_tcp` and `rtl_biast`. The Blog V4 needs rtl-sdr 2.x |
+| Package | `rtl-sdr`, which provides `rtl_tcp`. The Blog V4 needs rtl-sdr 2.x |
 | Host plugin | **RTL-SDR**, installed and enabled first. SDR Server adds a tab to its page |
 | Network | Enough bandwidth for the stream: about 16 Mbit/s at 1.024 MS/s and 38 Mbit/s at 2.4 MS/s |
 | Client | An SDR program that speaks `rtl_tcp` (SDR++, GQRX, SDR#, GNU Radio osmosdr, CubicSDR), or listening-post |
@@ -101,12 +101,11 @@ connected clients.
 
 | Item | What it does |
 | --- | --- |
-| Status dot and line | Green while serving. The line reads `idle`, `serving on <address>:<port> -- <who can connect> -- tuned <MHz>` (plus `antenna power ON` if it is), `busy -- the dongle is in use by …`, or `stopped -- <reason>` |
+| Status dot and line | Green while serving. The line reads `idle`, `serving on <address>:<port> -- <who can connect> -- tuned <MHz>`, `busy -- the dongle is in use by …`, or `stopped -- <reason>` |
 | Who can connect | **This device only (SSH tunnel)**, **My Tailscale network** (shows the Tailscale address, or that Tailscale is not running), or **Anyone on the local network** (asks you to confirm). Locked while the server runs |
-| Antenna power (bias tee) | Shown only on dongles with a switchable bias tee, or if the setting is already on. Asks you to confirm when turning it on. Locked while the server runs |
 | Keep running | Off: the server stops after 10 idle minutes. On: it serves until you press Stop |
 | Start server / Stop | Admin only. Start is greyed out while another receiver holds the dongle |
-| Dongle line | The dongle found on USB, how many, and whether antenna power is available. Hover for the reason |
+| Dongle line | The dongle found on USB, and how many |
 | Warning | Shown in amber while **Anyone on the local network** is selected |
 
 ### Spectrum
@@ -127,7 +126,7 @@ The connected client's address and how long it has been connected. Only one clie
 ## Who can connect
 
 Pick the narrowest option that works for you: anyone who can reach the server can listen through the
-dongle, retune it, change its gain and sample rate, and on Blog dongles switch on antenna power.
+dongle, retune it, and change its gain and sample rate.
 
 | Option | Listens on | Who can connect | Login and encryption |
 | --- | --- | --- | --- |
@@ -242,43 +241,12 @@ almost no load on the Meshpoint.
 
 ## Antenna power (bias tee)
 
-Antenna power puts about 4.5 V DC on the dongle's antenna connector, to run an LNA or an active antenna; it
-is off by default and offered only on dongles known to switch it safely.
+Antenna power (bias tee) is **not supported** by the SDR Server. The server never starts `rtl_tcp` with
+`-T`, and the relay drops a connected SDR program's bias-tee command before it reaches `rtl_tcp`, so the
+antenna connector is never powered from here.
 
-**Only use it with equipment that expects DC on its input.** A DC-shorted antenna (many loops and folded
-dipoles), or a filter or passive device that does not expect DC, can be damaged, or can damage the dongle.
-
-### Which dongles
-
-The plugin reads the dongle's USB strings and offers the option only for RTL-SDR Blog models (manufacturer
-`RTLSDRBlog`, product `Blog V3` or `Blog V4`). On other dongles the same command drives a general-purpose
-pin that may be unconnected or wired to something else, so the option is hidden and the plugin never sends
-it.
-
-- With several RTL dongles plugged in, it is offered only if every one qualifies, because which one opens
-  first is not certain.
-- An older Blog V3 that reports generic `Realtek` strings can be declared in `local.yaml` with
-  `plugins.rtltcp.bias_tee_capable: true`.
-- If the setting is on and you swap to a dongle without a switchable bias tee, the setting is ignored (the
-  tab says so), and you can still untick it.
-
-### Using it
-
-1. Stop the server. The setting is locked while it runs.
-2. Tick **Antenna power (bias tee)** and confirm.
-3. Start the server. The status line ends `antenna power ON`.
-
-The setting is saved as `plugins.rtltcp.bias_tee` and applied at each start.
-
-### Switched off at every stop
-
-A connected SDR program can also switch antenna power on, whatever the tab says. So on Blog dongles, every
-time the server stops (Stop, idle stop, or `rtl_tcp` exiting) the plugin runs `rtl_biast -b 0` before
-releasing the dongle. The next receiver never inherits a powered connector. The tab shows a note if that
-fails or `rtl_biast` is missing.
-
-On dongles without a switchable bias tee, the plugin drops a client's bias-tee command before it reaches
-the dongle.
+Antenna power is outside the scope of this LoRa-band receiver. Power an LNA or an active antenna from an
+external bias-tee injector instead.
 
 ## Unattended serving and sharing the dongle
 
@@ -318,8 +286,6 @@ unplugged, the plugin notices, releases the dongle and shows the reason in the s
 | Audio stutters, waterfall in your program skips | Network too slow for the sample rate | Lower the sample rate; use wired Ethernet |
 | Tab waterfall says `Waiting for data...` | Server just started, or the browser lost the connection | Wait a few seconds; reload the page |
 | Server stopped by itself | Idle stop after 10 minutes, or `rtl_tcp` exited | Tick **Keep running**; read the reason in the status line |
-| Antenna power option missing | Dongle not recognised as an RTL-SDR Blog model | Expected on other dongles; for a generic-string Blog V3, set `bias_tee_capable: true` |
-| `could not switch antenna power off` note | `rtl_biast` failed or is missing | Install `rtl-sdr`; unplug the dongle to be sure the power is off |
 
 To see what the plugin logged, run `sudo journalctl -u meshpoint | grep -i rtltcp` on the device.
 
@@ -327,9 +293,9 @@ To see what the plugin logged, run `sudo journalctl -u meshpoint | grep -i rtltc
 
 ### Settings
 
-Set under `plugins.rtltcp` in `config/local.yaml`. The tab saves `bind`, `bias_tee` and `keep_running` for
-you; the others take effect at the next restart. An invalid value is ignored, with a warning in the log,
-and its default used.
+Set under `plugins.rtltcp` in `config/local.yaml`. The tab saves `bind` and `keep_running` for you; the
+others take effect at the next restart. An invalid value is ignored, with a warning in the log, and its
+default used.
 
 ```yaml
 plugins:
@@ -341,8 +307,6 @@ plugins:
     ppm: 0                   # -200 to 200
     frequency_mhz: 100       # starting frequency, 24-1766
     keep_running: false
-    bias_tee: false          # antenna power at start
-    bias_tee_capable: false  # true only for a Blog V3 that reports generic Realtek strings
 ```
 
 ### HTTP API
@@ -357,7 +321,6 @@ Setting changes are recorded in the audit log.
 | `POST /start` (admin) | Start the server |
 | `POST /stop` (admin) | Stop and release the dongle |
 | `PUT /bind` (admin) | `{"bind": "localhost" \| "tailscale" \| "all"}`; refused while running |
-| `PUT /bias-tee` (admin) | `{"bias_tee": true \| false}`; refused while running, or if the dongle cannot |
 | `PUT /keep-running` (admin) | `{"keep_running": true \| false}` |
 
 ### Limits

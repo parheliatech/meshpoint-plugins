@@ -6,9 +6,6 @@
  *   tailscale  -- devices on your Tailscale network
  *   all        -- anyone who can reach this device on the network
  * The choice is saved (PUT /api/rtltcp/bind) and can only change while stopped.
- *
- * Antenna power (bias tee) is a setting for the next start (PUT /api/rtltcp/bias-tee); the server
- * switches it off again at every stop.
  */
 (function () {
     'use strict';
@@ -70,10 +67,6 @@
                                     </select>
                                 </label>
                                 <label class="pager-idle-toggle"
-                                       title="Put DC power on the antenna connector (bias tee) for an LNA or active antenna. Applied at start; switched off at every stop.">
-                                    <input type="checkbox" data-rt-bias> Antenna power (bias tee)
-                                </label>
-                                <label class="pager-idle-toggle"
                                        title="Keep serving with this tab closed and no client connected (no 10-minute auto-stop). Holds the RTL-SDR dongle until you press Stop.">
                                     <input type="checkbox" data-rt-keep> Keep running
                                 </label>
@@ -114,9 +107,6 @@
             const bind = root.querySelector('[data-rt-bind]');
             bind.disabled = readOnly;
             bind.addEventListener('change', () => this._setBind(bind));
-            const bias = root.querySelector('[data-rt-bias]');
-            bias.disabled = readOnly;
-            bias.addEventListener('change', () => this._setBias(bias));
             const keep = root.querySelector('[data-rt-keep]');
             keep.disabled = readOnly;
             keep.addEventListener('change', () => this._put('keep-running', { keep_running: keep.checked }));
@@ -223,24 +213,13 @@
             const previous = this._status ? this._status.bind : 'localhost';
             const value = select.value;
             if (value === 'all' && !window.confirm(
-                'Anyone who can reach this device on the network will be able to listen through the RTL-SDR, ' +
-                'retune it, and switch on antenna power (bias tee). The SDR Server has no password and no encryption.\n\n' +
+                'Anyone who can reach this device on the network will be able to listen through the RTL-SDR ' +
+                'and retune it. The SDR Server has no password and no encryption.\n\n' +
                 'Allow connections from the whole local network?')) {
                 select.value = previous;
                 return;
             }
             if (!(await this._put('bind', { bind: value }))) select.value = previous;
-        }
-
-        async _setBias(box) {
-            if (box.checked && !window.confirm(
-                'Antenna power puts DC voltage (about 4.5 V) on the antenna connector at the next start.\n\n' +
-                'Use it only with an LNA or active antenna that needs it. It can damage equipment that ' +
-                'does not expect DC, and a short on the antenna side can damage the dongle.\n\nTurn it on?')) {
-                box.checked = false;
-                return;
-            }
-            if (!(await this._put('bias-tee', { bias_tee: box.checked }))) box.checked = !box.checked;
         }
 
         _setText(text) {
@@ -271,11 +250,6 @@
             else if (status.running) {
                 text = `serving on ${status.address}:${status.port} -- ${BIND_LABELS[status.bind] || status.bind}`;
                 if (status.tuned_hz) text += ` -- tuned ${(status.tuned_hz / 1e6).toFixed(4)} MHz`;
-                if (status.bias_tee_active) text += ' -- antenna power ON';
-                // Distinguish the configured setting from what a client last asked for.
-                if (status.bias_tee_client_request != null) {
-                    text += ` -- client requested antenna power ${status.bias_tee_client_request ? 'ON' : 'OFF'}`;
-                }
             }
             else if (busyOwner) text = `busy -- the dongle is in use by ${OWNER_LABELS[busyOwner] || busyOwner}`;
             else if (status.last_error) text = `stopped -- ${status.last_error}`;
@@ -298,39 +272,18 @@
             if (document.activeElement !== keep) keep.checked = !!status.keep_running;
 
             const dongle = status.dongle || {};
-            const capable = !!dongle.bias_tee_capable;
             const dongleEl = this._root.querySelector('[data-rt-dongle]');
             if (!dongle.found) dongleEl.textContent = 'Dongle: no RTL-SDR found on USB';
             else {
                 const more = dongle.count > 1 ? ` (+${dongle.count - 1} more)` : '';
-                dongleEl.textContent = `Dongle: ${dongle.name}${more} -- antenna power ${capable ? 'available' : 'not available'}`;
+                dongleEl.textContent = `Dongle: ${dongle.name}${more}`;
             }
-            dongleEl.title = dongle.reason || '';
-
-            // Shown only when this dongle can switch antenna power, or when the saved setting is on
-            // (so it can be turned off even after swapping to a dongle that cannot).
-            const bias = this._root.querySelector('[data-rt-bias]');
-            bias.parentElement.style.display = capable || status.bias_tee ? '' : 'none';
-            if (document.activeElement !== bias) bias.checked = !!status.bias_tee;
-            bias.disabled = readOnly || !!status.running || (!capable && !status.bias_tee);
-            bias.parentElement.title = status.running
-                ? 'Stop the server to change antenna power'
-                : !capable
-                    ? `Ignored: ${dongle.reason || 'this dongle has no switchable bias tee'}. Untick to clear the setting.`
-                    : 'Put DC power on the antenna connector (bias tee) for an LNA or active antenna. Applied at start; switched off at every stop.';
 
             const warning = this._root.querySelector('[data-rt-warning]');
             const warnings = [];
             if (status.bind === 'all') {
-                // A client can switch antenna power only when the dongle is capable and it is enabled here.
-                warnings.push('Open to the local network: anyone who can reach this device can listen and retune' +
-                    (capable && status.bias_tee ? ', and switch on antenna power' : '') +
-                    '. The SDR Server has no password and no encryption.');
-            }
-            // Antenna power may still be on: show the backend's note so the operator knows to check.
-            const note = status.bias_tee_note || '';
-            if (note.includes('may still be on') || note.indexOf('could not switch antenna power off') === 0) {
-                warnings.push(`Antenna power: ${note}. Check the antenna connector before attaching equipment.`);
+                warnings.push('Open to the local network: anyone who can reach this device can listen and retune. ' +
+                    'The SDR Server has no password and no encryption.');
             }
             if (warnings.length) {
                 warning.style.display = '';

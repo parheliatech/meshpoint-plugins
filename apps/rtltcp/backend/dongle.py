@@ -1,13 +1,7 @@
 """Which RTL-SDR is plugged in, read from sysfs without opening it (another receiver may hold it).
 
-Used to decide whether the dongle has a software-switchable bias tee. Only RTL-SDR Blog dongles
-(V3/V4 with Blog firmware strings: manufacturer "RTLSDRBlog", product "Blog V...") are treated as having
-one. On other dongles ``rtl_tcp -T`` and ``rtl_biast`` drive GPIO 0, which may be unconnected or wired
-to something else, so the plugin leaves it alone. Older Blog V3s that report generic "Realtek" strings
-can be declared with ``plugins.rtltcp.bias_tee_capable: true``.
-
-rtl_tcp opens device index 0. With several RTL dongles the index order is libusb's, which sysfs cannot
-tell us for certain, so the bias tee counts as present only if every RTL dongle has one.
+Reports what is on the USB bus (count and a display name) for the dashboard. rtl_tcp opens device
+index 0; with several RTL dongles the index order is libusb's, which sysfs cannot tell us for certain.
 """
 
 from __future__ import annotations
@@ -60,25 +54,12 @@ def find_dongles(root: str = SYSFS_USB) -> list:
     return found
 
 
-def has_switchable_bias_tee(d: dict) -> bool:
-    return d.get("manufacturer", "").lower() == "rtlsdrblog" and d.get("product", "").lower().startswith("blog v")
-
-
-def describe(override: bool = False, root: str = SYSFS_USB) -> dict:
-    """``{"found", "count", "name", "bias_tee_capable", "reason"}`` for the dongle rtl_tcp will open."""
+def describe(root: str = SYSFS_USB) -> dict:
+    """``{"found", "count", "name"}`` for the dongle rtl_tcp will open (device index 0)."""
     dongles = find_dongles(root)
     if not dongles:
-        return {"found": False, "count": 0, "name": "", "bias_tee_capable": bool(override),
-                "reason": "declared in plugins.rtltcp.bias_tee_capable" if override else "no RTL-SDR dongle found"}
+        return {"found": False, "count": 0, "name": ""}
     first = dongles[0]
     name = " ".join(x for x in (first["manufacturer"], first["product"]) if x) or first["usb_id"]
-    if override:
-        capable, reason = True, "declared in plugins.rtltcp.bias_tee_capable"
-    elif all(has_switchable_bias_tee(d) for d in dongles):
-        capable, reason = True, "RTL-SDR Blog dongle"
-    elif len(dongles) > 1:
-        capable, reason = False, "several RTL-SDR dongles are plugged in and not all are RTL-SDR Blog models"
-    else:
-        capable, reason = False, "%s has no known software-switchable bias tee" % name
-    return {"found": True, "count": len(dongles), "name": name, "bias_tee_capable": capable, "reason": reason}
+    return {"found": True, "count": len(dongles), "name": name}
 

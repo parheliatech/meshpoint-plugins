@@ -9,8 +9,8 @@ address the user chose (this device / Tailscale / local network). It:
 - reads the frequency and sample-rate commands, so the plugin knows the current tuning;
 - takes short I/Q snapshots for the tab's waterfall (the FFT runs in the browser) while someone is
   watching, whether or not an outside client is connected;
-- drops a client's bias-tee command on dongles without a switchable bias tee (GPIO 0 may be wired to
-  something else there);
+- drops a client's bias-tee command outright: antenna power (bias tee) is not supported, so it is never
+  forwarded to rtl_tcp;
 - never lets a slow client stall the stream: past a buffer limit, data for that client is dropped
   (counted) instead of queued, as rtl_tcp does;
 - handles the stream in whole I/Q pairs only: TCP reads can end halfway through a pair, so the odd byte
@@ -50,12 +50,10 @@ _READ_SIZE = 65536
 
 
 class IqRelay:
-    def __init__(self, center_hz: int, sample_rate: int, allow_bias_command: bool,
+    def __init__(self, center_hz: int, sample_rate: int,
                  on_lost: Optional[Callable[[str], None]] = None) -> None:
         self.center_hz = int(center_hz)
         self.sample_rate = int(sample_rate)
-        self.allow_bias_command = allow_bias_command
-        self.client_bias_on: Optional[bool] = None   # last antenna-power state a client asked for, if any
         self.session = time.monotonic_ns()           # identifies this run's waterfall sequence
         self._on_lost = on_lost
         self.header = b""
@@ -190,12 +188,9 @@ class IqRelay:
         """Apply one client command; returns False if it was blocked (not forwarded)."""
         code, value = struct.unpack(">BI", cmd)
         if code == CMD_SET_BIAS_TEE:
-            if not self.allow_bias_command:
-                self.stats["blocked_bias_commands"] += 1
-                logger.warning("rtltcp: blocked a client's bias-tee command "
-                               "(antenna power is not enabled for this dongle)")
-                return False
-            self.client_bias_on = value != 0
+            self.stats["blocked_bias_commands"] += 1
+            logger.warning("rtltcp: blocked a client's bias-tee command (antenna power is not supported)")
+            return False
         if code == CMD_SET_FREQ and value != self.center_hz:
             self.center_hz = value
             self._retuned()

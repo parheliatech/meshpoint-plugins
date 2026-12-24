@@ -12,8 +12,7 @@ Required command: `rtl_tcp` (Debian/Raspberry Pi OS package `rtl-sdr`). Setup do
 ## Who can connect
 
 `rtl_tcp` has **no password and no encryption**. Anyone who can reach its port can listen through the
-dongle, retune it, change its gain and sample rate, and (rtl-sdr 2.x) switch on the bias tee, which puts
-DC power on the antenna connector. So the tab lets you choose where it listens:
+dongle, retune it, and change its gain and sample rate. So the tab lets you choose where it listens:
 
 | Setting | Listens on | Who can connect |
 |---|---|---|
@@ -34,28 +33,10 @@ needs a recent rtl-sdr library (2.x prints "RTL-SDR Blog V4 Detected"). Not othe
 
 ## Antenna power (bias tee)
 
-**Antenna power (bias tee)** on the tab puts DC power (about 4.5 V on RTL-SDR Blog V3/V4 dongles) on
-the antenna connector, for an LNA or an active antenna. It is off by default, asks for confirmation,
-is applied when the server starts (`rtl_tcp -T`), and can only change while the server is stopped.
-It is saved as `plugins.rtltcp.bias_tee`.
-
-It is offered only when the dongle is known to have a software-switchable bias tee: the plugin reads the
-USB strings from sysfs and accepts RTL-SDR Blog models (manufacturer `RTLSDRBlog`, product `Blog V3` /
-`Blog V4`). On other dongles `-T` and `rtl_biast` drive GPIO 0, which may be unconnected or wired to
-something else, so the option is hidden and the plugin never sends either. With several RTL dongles
-plugged in, it is offered only if all of them qualify, because which one rtl_tcp opens is not certain.
-Older Blog V3s that report generic `Realtek` strings can be declared with
-`plugins.rtltcp.bias_tee_capable: true`. If the setting is on and the dongle is swapped for one without
-a switchable bias tee, the setting is ignored (the tab says so) and can still be turned off.
-
-A connected client can also switch the bias tee on, whatever this setting says. So, on dongles that
-have one, every time the server stops (Stop, idle stop, or rtl_tcp exiting), the plugin runs
-`rtl_biast -b 0` before releasing
-the dongle, so the next receiver does not inherit a powered antenna connector. The tab shows if that
-fails or `rtl_biast` is missing (it ships in the same `rtl-sdr` package).
-
-Only use it with equipment that expects DC on its input. A DC-shorted antenna or a passive device that
-does not expect DC can be damaged, or can damage the dongle.
+Antenna power (bias tee) is **not supported**. The SDR Server never passes `rtl_tcp -T`, and a connected
+client's bias-tee command is dropped by the relay before it reaches `rtl_tcp`, so the antenna connector
+is never powered from here. Antenna power is outside the scope of this LoRa-band receiver; power an LNA
+or active antenna from an external injector instead.
 
 ## Spectrum waterfall
 
@@ -68,7 +49,7 @@ How: `rtl_tcp` streams to only one client, so it listens privately on 127.0.0.1 
 client. The plugin serves your SDR program on the address chosen above, passes its commands through
 (noting frequency and sample-rate changes), and samples the stream for the tab a few times a second,
 only while the tab is open. The FFT runs in your browser, not on the device. The same relay also drops
-a client's bias-tee command on dongles without a switchable bias tee.
+a client's bias-tee command, so antenna power is never switched on.
 
 ## Using it
 
@@ -86,8 +67,6 @@ plugins:
     gain_db: 30              # omit for automatic gain
     ppm: 0
     frequency_mhz: 100
-    bias_tee: false          # antenna power at start; set from the tab
-    bias_tee_capable: false  # true only for a Blog V3 that reports generic Realtek strings
 ```
 
 Network load is 16 bits per sample: about 16 Mbit/s at 1.024 MS/s and 38 Mbit/s at 2.4 MS/s. Over a

@@ -1,12 +1,11 @@
-"""rtl_tcp endpoints: status / iq / start / stop / keep-running / bind / bias-tee.
+"""rtl_tcp endpoints: status / iq / start / stop / keep-running / bind.
 
-Changing who can connect (``PUT /bind``) or antenna power (``PUT /bias-tee``) is admin-only, audited,
-saved to local.yaml (``plugins.rtltcp.bind`` / ``.bias_tee``), and refused while the server runs.
+Changing who can connect (``PUT /bind``) is admin-only, audited, saved to local.yaml
+(``plugins.rtltcp.bind``), and refused while the server runs.
 """
 
 from __future__ import annotations
 
-import asyncio
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -99,10 +98,6 @@ def _persist_bind(value: str) -> None:
     _persist_setting("bind", value)
 
 
-def _persist_bias_tee(value: bool) -> None:
-    _persist_setting("bias_tee", bool(value))
-
-
 class KeepRunningRequest(BaseModel):
     keep_running: StrictBool
 
@@ -151,34 +146,4 @@ async def set_bind(
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
     listener.set_bind(req.bind)
-    return await listener.current_status()
-
-
-class BiasTeeRequest(BaseModel):
-    bias_tee: StrictBool
-
-
-@router.put("/bias-tee")
-async def set_bias_tee(
-    req: BiasTeeRequest,
-    _claims: SessionClaims = Depends(require_admin),
-    audit: AuditLogWriter = Depends(get_audit_writer),
-):
-    """Antenna power (bias tee) at the next start: DC on the antenna connector for an LNA or active antenna."""
-    listener = _require_listener()
-    info = await asyncio.to_thread(listener.dongle_info) if req.bias_tee else None
-    if listener.busy:
-        raise HTTPException(409, "Stop the server before changing antenna power")
-    if info is not None and not info["bias_tee_capable"]:
-        raise HTTPException(422, "Antenna power is not available: %s" % info["reason"])
-    with audit.timed_action(
-        user=_claims.subject,
-        action="config.plugin_update",
-        params={"plugin_id": "rtltcp", "bias_tee": req.bias_tee},
-    ):
-        try:
-            _persist_bias_tee(req.bias_tee)
-        except PermissionError as exc:
-            raise HTTPException(403, str(exc)) from exc
-    listener.set_bias_tee(req.bias_tee, info)
     return await listener.current_status()

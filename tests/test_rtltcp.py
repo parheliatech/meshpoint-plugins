@@ -41,8 +41,8 @@ PROC_TCP = textwrap.dedent("""\
 """)
 
 
-BLOG_V4 = {"found": True, "count": 1, "name": "RTLSDRBlog Blog V4", "bias_tee_capable": True, "reason": "RTL-SDR Blog dongle"}
-GENERIC = {"found": True, "count": 1, "name": "Realtek RTL2838UHIDIR", "bias_tee_capable": False, "reason": "Realtek RTL2838UHIDIR has no known software-switchable bias tee"}
+BLOG_V4 = {"found": True, "count": 1, "name": "RTLSDRBlog Blog V4"}
+GENERIC = {"found": True, "count": 1, "name": "Realtek RTL2838UHIDIR"}
 
 
 def fake_usb(root, devices):
@@ -61,33 +61,21 @@ class DongleTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
 
-    def test_blog_v4_has_switchable_bias_tee(self):
+    def test_describe_names_the_first_dongle(self):
         fake_usb(self.root, [("1-1.1", "0bda", "2838", 1, 4, "RTLSDRBlog", "Blog V4"),
                              ("1-1.4", "10c4", "ea60", 1, 5, "Silicon Labs", "CP2102")])
         info = dongle.describe(root=self.root)
-        self.assertEqual((info["found"], info["count"], info["name"], info["bias_tee_capable"]),
-                         (True, 1, "RTLSDRBlog Blog V4", True))
+        self.assertEqual((info["found"], info["count"], info["name"]), (True, 1, "RTLSDRBlog Blog V4"))
 
-    def test_generic_dongle_does_not(self):
-        fake_usb(self.root, [("1-1", "0bda", "2838", 1, 2, "Realtek", "RTL2838UHIDIR")])
-        info = dongle.describe(root=self.root)
-        self.assertFalse(info["bias_tee_capable"])
-        self.assertIn("RTL2838UHIDIR", info["reason"])
-
-    def test_mixed_dongles_do_not_count_because_index_0_is_uncertain(self):
+    def test_counts_every_rtl_dongle(self):
         fake_usb(self.root, [("1-1", "0bda", "2838", 1, 2, "RTLSDRBlog", "Blog V3"),
                              ("1-2", "0bda", "2832", 1, 3, "Realtek", "RTL2832U")])
         info = dongle.describe(root=self.root)
-        self.assertEqual((info["count"], info["bias_tee_capable"]), (2, False))
-        self.assertIn("several", info["reason"])
-
-    def test_override_declares_a_generic_labelled_v3(self):
-        fake_usb(self.root, [("1-1", "0bda", "2838", 1, 2, "Realtek", "RTL2838UHIDIR")])
-        self.assertTrue(dongle.describe(override=True, root=self.root)["bias_tee_capable"])
+        self.assertEqual(info["count"], 2)
 
     def test_no_dongle(self):
         info = dongle.describe(root=self.root)
-        self.assertEqual((info["found"], info["bias_tee_capable"]), (False, False))
+        self.assertEqual((info["found"], info["count"], info["name"]), (False, 0, ""))
         self.assertEqual(dongle.describe(root=os.path.join(self.root, "missing"))["count"], 0)
 
 
@@ -142,30 +130,16 @@ class ConfigTests(unittest.TestCase):
                                "-P", "-3", "-g", "30"])
         self.assertNotIn("-T", RtlTcpListener().command(40123))
 
-    def test_bias_tee_adds_dash_t_and_only_a_real_true_enables_it(self):
-        self.assertIn("-T", RtlTcpListener(bias_tee=True).command(40123))
-        self.assertNotIn("-T", RtlTcpListener(bias_tee=True).command(40123, bias_ok=False))
-        self.assertFalse(RtlTcpListener.from_config({"bias_tee": "yes"}).bias_tee)
-        self.assertTrue(RtlTcpListener.from_config({"bias_tee": True}).bias_tee)
-
-    def test_bias_tee_needs_a_capable_dongle(self):
+    def test_antenna_power_is_not_supported(self):
+        # Antenna power (bias tee) is gone: no -T, no setter, no status fields, and stale config is ignored.
         listener = RtlTcpListener()
-        with mock.patch.object(dongle, "describe", return_value=GENERIC):
-            with self.assertRaises(ValueError):
-                listener.set_bias_tee(True)
-            listener.set_bias_tee(False)          # turning it off is always allowed
-        self.assertFalse(listener.bias_tee)
-        self.assertTrue(RtlTcpListener.from_config({"bias_tee_capable": True}).bias_tee_override)
-        self.assertFalse(RtlTcpListener.from_config({"bias_tee_capable": "yes"}).bias_tee_override)
-
-    def test_bias_tee_cannot_change_while_running(self):
-        listener = RtlTcpListener()
-        with mock.patch.object(dongle, "describe", return_value=BLOG_V4):
-            listener.set_bias_tee(True)
-        listener._proc = mock.Mock(returncode=None, pid=1)
-        with self.assertRaises(ValueError):
-            listener.set_bias_tee(False)
-        self.assertTrue(listener.bias_tee)
+        self.assertNotIn("-T", listener.command(40123))
+        self.assertFalse(hasattr(listener, "set_bias_tee"))
+        self.assertFalse(hasattr(listener, "bias_tee"))
+        status = listener.status()
+        self.assertFalse(any(key.startswith("bias") for key in status))
+        # A leftover bias_tee / bias_tee_capable in local.yaml must not break construction.
+        RtlTcpListener.from_config({"bias_tee": True, "bias_tee_capable": True})
 
     def test_tailscale_mode_needs_tailscale(self):
         with mock.patch.object(netinfo, "tailscale_ipv4", return_value=None):
@@ -244,10 +218,6 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         exe = Path(tmp.name) / "rtl_tcp"
         exe.write_text(FAKE_RTL_TCP.format(python=sys.executable))
         exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
-        self.biast_log = Path(tmp.name) / "biast.log"
-        biast = Path(tmp.name) / "rtl_biast"
-        biast.write_text("#!/bin/sh\necho \"$@\" >> %s\n" % self.biast_log)
-        biast.chmod(biast.stat().st_mode | stat.S_IEXEC)
         patcher = mock.patch.dict(os.environ, {"PATH": tmp.name + os.pathsep + os.environ.get("PATH", "")})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -313,8 +283,6 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(listener.running)
         self.assertIsNone(sdr_registry.current_owner())
         self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual(self.biast_log.read_text().split(), ["-b", "0"])   # antenna power off at stop
-        self.assertEqual(listener.status()["bias_tee_note"], "antenna power switched off at stop")
 
     async def test_waterfall_snapshots_carry_the_current_tuning(self):
         listener = RtlTcpListener(port=self.port, frequency_mhz=433.92)
@@ -345,11 +313,14 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listener.iq(0),
                          {"running": False, "session": None, "center_hz": None, "sample_rate": None, "rows": []})
 
-    async def test_generic_dongle_blocks_a_client_bias_tee_command(self):
+    async def test_client_bias_tee_command_is_always_blocked(self):
+        # Antenna power is unsupported: -T is never launched, and a client's bias-tee command is dropped
+        # (its other commands still pass).
         listener = RtlTcpListener(port=self.port)
-        with mock.patch.object(dongle, "describe", return_value=GENERIC):
-            await listener.start()
+        await listener.start()
         try:
+            with open("/proc/%d/cmdline" % listener._proc.pid, "rb") as fh:
+                self.assertNotIn(b"-T", fh.read().split(b"\0"))
             reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
             await reader.readexactly(12)
             writer.write(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1))
@@ -361,40 +332,6 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             writer.close()
         finally:
             await listener.stop()
-
-    async def test_bias_tee_start_passes_dash_t(self):
-        listener = RtlTcpListener(port=self.port, bias_tee=True)
-        await listener.start()
-        try:
-            with open("/proc/%d/cmdline" % listener._proc.pid, "rb") as fh:
-                self.assertIn(b"-T", fh.read().split(b"\0"))
-            self.assertTrue(listener.status()["bias_tee_active"])
-        finally:
-            await listener.stop()
-        self.assertEqual(self.biast_log.read_text().split(), ["-b", "0"])
-
-    async def test_generic_dongle_never_gets_dash_t_or_rtl_biast(self):
-        listener = RtlTcpListener(port=self.port, bias_tee=True)        # setting saved earlier, e.g. before a swap
-        with mock.patch.object(dongle, "describe", return_value=GENERIC):
-            await listener.start()
-            try:
-                with open("/proc/%d/cmdline" % listener._proc.pid, "rb") as fh:
-                    self.assertNotIn(b"-T", fh.read().split(b"\0"))
-                st = listener.status()
-                self.assertFalse(st["bias_tee_active"])
-                self.assertIn("ignored", st["bias_tee_note"])
-            finally:
-                await listener.stop()
-        self.assertFalse(self.biast_log.exists())
-        self.assertIsNone(sdr_registry.current_owner())
-
-    async def test_missing_rtl_biast_is_reported(self):
-        listener = RtlTcpListener(port=self.port)
-        await listener.start()
-        real_which = lmod.shutil.which
-        with mock.patch.object(lmod.shutil, "which", lambda name: None if name == "rtl_biast" else real_which(name)):
-            await listener.stop()
-        self.assertIn("rtl_biast not found", listener.status()["bias_tee_note"])
         self.assertIsNone(sdr_registry.current_owner())
 
     async def test_refuses_when_another_receiver_holds_the_dongle(self):
@@ -438,7 +375,6 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(proc.returncode, "rtl_tcp is still running")
         self.assertFalse(listener.running)
         self.assertIsNone(listener._relay)
-        self.assertEqual(self.biast_log.read_text().split(), ["-b", "0"])     # antenna power off here too
         await asyncio.sleep(0)
         self.assertEqual(asyncio.all_tasks() - {asyncio.current_task()}, set())
         sdr_registry.claim("rtl433")                 # another receiver can have the dongle now
@@ -448,7 +384,6 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         for cancels in (1, 2):                       # a second cancel must not cut the cleanup short
             with self.subTest(cancels=cancels):
                 sdr_registry._owner = None
-                self.biast_log.unlink(missing_ok=True)
                 listener = RtlTcpListener(port=self.port)
                 with mock.patch.object(netinfo, "process_tcp", return_value={"listening": False, "clients": []}), \
                         mock.patch.object(lmod, "_TERM_GRACE_SECS", 0.3):
@@ -492,7 +427,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(listener.running)
         self.assertIsNone(sdr_registry.current_owner())
 
-    async def test_who_can_connect_and_antenna_power_are_frozen_during_startup(self):
+    async def test_who_can_connect_is_frozen_during_startup(self):
         """Exposure must not change mid-start: the relay would bind one address while status reports another."""
         started = asyncio.Event()
 
@@ -507,48 +442,11 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(listener.busy)               # but a start is in progress
             with self.assertRaises(ValueError):
                 listener.set_bind("all")
-            with self.assertRaises(ValueError):
-                listener.set_bias_tee(True)
             self.assertEqual(listener.bind, "localhost")
             start.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await start
         self.assertIsNone(sdr_registry.current_owner())
-
-    async def test_capable_dongle_blocks_a_client_bias_command_until_the_admin_enables_it(self):
-        """A dongle that can switch antenna power, but with it left off here, still refuses a client's command."""
-        listener = RtlTcpListener(port=self.port)            # BLOG_V4 (capable), bias_tee default off
-        await listener.start()
-        try:
-            self.assertFalse(listener.status()["bias_tee_allowed"])
-            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
-            await reader.readexactly(12)
-            writer.write(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1))
-            writer.write(struct.pack(">BI", relay.CMD_SET_FREQ, 100_000_000))
-            await writer.drain()
-            self.assertTrue(await self.wait_for(lambda: self.logged_commands()))
-            self.assertEqual(self.logged_commands(), ["01" + format(100_000_000, "08x")])   # only the retune
-            self.assertEqual(listener.status()["relay"]["blocked_bias_commands"], 1)
-            self.assertIsNone(listener.status()["bias_tee_client_request"])
-            writer.close()
-        finally:
-            await listener.stop()
-
-    async def test_client_bias_command_is_forwarded_and_tracked_once_the_admin_enables_it(self):
-        listener = RtlTcpListener(port=self.port, bias_tee=True)   # admin turned antenna power on
-        await listener.start()
-        try:
-            self.assertTrue(listener.status()["bias_tee_allowed"])
-            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
-            await reader.readexactly(12)
-            writer.write(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1))
-            await writer.drain()
-            self.assertTrue(await self.wait_for(
-                lambda: listener.status()["bias_tee_client_request"] is True))
-            self.assertEqual(self.logged_commands(), ["0e" + format(1, "08x")])
-            writer.close()
-        finally:
-            await listener.stop()
 
     async def test_a_restart_starts_a_new_waterfall_session(self):
         listener = RtlTcpListener(port=self.port)
@@ -565,26 +463,24 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
 
 class RelayUnitTests(unittest.TestCase):
     def test_each_relay_has_its_own_waterfall_session(self):
-        a = relay.IqRelay(1, 1_024_000, allow_bias_command=False)
-        b = relay.IqRelay(1, 1_024_000, allow_bias_command=False)
+        a = relay.IqRelay(1, 1_024_000)
+        b = relay.IqRelay(1, 1_024_000)
         self.assertNotEqual(a.session, b.session)
 
-    def test_an_allowed_bias_command_is_recorded(self):
-        r = relay.IqRelay(1, 1_024_000, allow_bias_command=True)
+    def test_a_client_bias_command_is_always_dropped(self):
+        r = relay.IqRelay(1, 1_024_000)
         r._up_writer = mock.Mock()
-        self.assertIsNone(r.client_bias_on)
-        self.assertTrue(r.handle_command(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1)))
-        self.assertTrue(r.client_bias_on)
-        self.assertTrue(r.handle_command(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 0)))
-        self.assertFalse(r.client_bias_on)
+        self.assertFalse(r.handle_command(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1)))
+        r._up_writer.write.assert_not_called()
+        self.assertEqual(r.stats["blocked_bias_commands"], 1)
 
     def test_no_sampling_without_a_viewer(self):
-        r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=False)
+        r = relay.IqRelay(100_000_000, 1_024_000)
         r._sample(bytes(relay.SNAPSHOT_BYTES * 2), time.monotonic())
         self.assertEqual(len(r._snapshots), 0)
 
     def test_retune_discards_a_partial_snapshot_and_holds(self):
-        r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=True)
+        r = relay.IqRelay(100_000_000, 1_024_000)
         r._up_writer = mock.Mock()
         r._viewer_at = time.monotonic()
         r._sample(bytes(100), time.monotonic())
@@ -595,17 +491,6 @@ class RelayUnitTests(unittest.TestCase):
         r._sample(bytes(relay.SNAPSHOT_BYTES), time.monotonic())        # inside the hold: not sampled
         self.assertEqual(len(r._snapshots), 0)
         r._up_writer.write.assert_called_once_with(struct.pack(">BI", relay.CMD_SET_FREQ, 144_390_000))
-
-    def test_bias_command_forwarded_only_when_allowed(self):
-        cmd = struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1)
-        blocked = relay.IqRelay(1, 1_024_000, allow_bias_command=False)
-        blocked._up_writer = mock.Mock()
-        self.assertFalse(blocked.handle_command(cmd))
-        blocked._up_writer.write.assert_not_called()
-        allowed = relay.IqRelay(1, 1_024_000, allow_bias_command=True)
-        allowed._up_writer = mock.Mock()
-        self.assertTrue(allowed.handle_command(cmd))
-        allowed._up_writer.write.assert_called_once_with(cmd)
 
 
 class IqAlignmentTests(unittest.IsolatedAsyncioTestCase):
@@ -641,7 +526,7 @@ class IqAlignmentTests(unittest.IsolatedAsyncioTestCase):
             self.received += data
 
     def relay(self, sizes, before_read=lambda n: None):
-        r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=False)
+        r = relay.IqRelay(100_000_000, 1_024_000)
         r._up_reader = self.Upstream(sizes, before_read)
         return r
 
@@ -736,13 +621,6 @@ class EventLoopTests(unittest.IsolatedAsyncioTestCase):
         status = await self.order_of_events(routes.status, (netinfo, "tailscale_ipv4", "100.64.0.7"))
         self.assertEqual(status["tailscale_address"], "100.64.0.7")
 
-    async def test_antenna_power_with_a_slow_dongle_lookup(self):
-        async def turn_on():
-            with self.assertRaises(routes.HTTPException) as ctx:
-                await routes.set_bias_tee(routes.BiasTeeRequest(bias_tee=True), mock.Mock(), mock.MagicMock())
-            return ctx.exception.status_code
-        self.assertEqual(await self.order_of_events(turn_on, (dongle, "describe", GENERIC)), 422)
-
     async def test_status_never_contacts_tailscaled(self):
         with mock.patch.object(netinfo, "tailscale_ipv4", return_value=None), \
                 mock.patch("socket.socket.connect", side_effect=AssertionError("connected to something")):
@@ -816,34 +694,16 @@ class BindRouteTests(unittest.TestCase):
                     # also refused mid start/stop, before the process is up (exposure must stay frozen)
                     listener._transitioning = True
                     self.assertEqual(client.put("/api/rtltcp/bind", headers=admin, json={"bind": "all"}).status_code, 409)
-                    self.assertEqual(client.put("/api/rtltcp/bias-tee", headers=admin, json={"bias_tee": True}).status_code, 409)
                     listener._transitioning = False
                     self.assertEqual(listener.bind, "tailscale")
 
                     self.assertEqual(client.post("/api/rtltcp/start", headers=viewer).status_code, 403)
                     self.assertEqual(client.post("/api/rtltcp/stop").status_code, 401)
 
-                    # antenna power: same rules as bind
-                    url = "/api/rtltcp/bias-tee"
-                    self.assertEqual(client.put(url, json={"bias_tee": True}).status_code, 401)
-                    self.assertEqual(client.put(url, headers=viewer, json={"bias_tee": True}).status_code, 403)
-                    self.assertEqual(client.put(url, headers=admin, json={"bias_tee": "true"}).status_code, 422)
-                    with mock.patch.object(dongle, "describe", return_value=GENERIC):
-                        res = client.put(url, headers=admin, json={"bias_tee": True})
-                    self.assertEqual(res.status_code, 422)
-                    self.assertIn("not available", res.json()["detail"])
+                    # antenna power is gone: the route no longer exists
+                    self.assertEqual(client.put("/api/rtltcp/bias-tee", headers=admin,
+                                                json={"bias_tee": True}).status_code, 404)
                     self.assertEqual(yaml.safe_load(path.read_text()), initial)       # nothing saved
-                    with mock.patch.object(dongle, "describe", return_value=BLOG_V4):
-                        res = client.put(url, headers=admin, json={"bias_tee": True})
-                    self.assertEqual(res.status_code, 200, res.text)
-                    self.assertTrue(res.json()["bias_tee"])
-                    initial["plugins"]["rtltcp"]["bias_tee"] = True
-                    self.assertEqual(yaml.safe_load(path.read_text()), initial)
-                    listener._proc = mock.Mock(returncode=None, pid=1)
-                    with mock.patch.object(netinfo, "process_tcp", return_value={"listening": True, "clients": []}):
-                        self.assertEqual(client.put(url, headers=admin, json={"bias_tee": False}).status_code, 409)
-                    listener._proc = None
-                    self.assertTrue(listener.bias_tee)
             finally:
                 routes.reset_routes()
                 dependencies.reset_auth()
