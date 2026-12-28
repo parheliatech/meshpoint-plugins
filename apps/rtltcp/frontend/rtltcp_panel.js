@@ -44,7 +44,10 @@
             this._root = null;
             this._timer = null;
             this._status = null;
-            this._busy = false;
+            this._busy = false;         // a start or stop is in progress
+            this._saving = false;       // a setting is being saved
+            this._saveError = '';       // why the last setting was not saved; shown until the next action
+            this._epoch = 0;            // rises with every action, so an older status reply is ignored
         }
 
         mount(root) {
@@ -109,7 +112,7 @@
             bind.addEventListener('change', () => this._setBind(bind));
             const keep = root.querySelector('[data-rt-keep]');
             keep.disabled = readOnly;
-            keep.addEventListener('change', () => this._put('keep-running', { keep_running: keep.checked }));
+            keep.addEventListener('change', () => this._save('keep-running', { keep_running: keep.checked }));
         }
 
         show() {
@@ -161,65 +164,88 @@
         }
 
         async _refresh() {
-            if (this._busy) return;
+            if (this._busy || this._saving) return;
+            const epoch = this._epoch;
             try {
                 const res = await fetch(`${API}/status`);
-                if (res.ok) this._render(await res.json());
+                if (!res.ok) return;
+                const body = await res.json();
+                if (epoch === this._epoch) this._render(body);
             } catch (_e) { /* next poll retries */ }
         }
 
-        async _post(action) {
-            this._busy = true;
-            const btn = this._root.querySelector(action === 'start' ? '[data-rt-start]' : '[data-rt-stop]');
-            btn.disabled = true;
-            this._setText(action === 'start' ? 'starting...' : 'stopping...');
+        async _request(path, options) {
             try {
-                const res = await fetch(`${API}/${action}`, { method: 'POST' });
-                const body = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                    this._busy = false;
-                    this._render(this._status || {}, body.detail || `HTTP ${res.status}`);
-                    return;
-                }
-                this._busy = false;
-                this._render(body);
+                const res = await fetch(`${API}/${path}`, options);
+                const body = await res.json().catch(() => null);
+                if (res.ok && body) return { body };
+                return { error: (body && body.detail) || `HTTP ${res.status}` };
             } catch (e) {
-                this._busy = false;
-                this._setText(`error -- ${e.message || e}`);
-            } finally {
-                btn.disabled = false;
+                return { error: String((e && e.message) || e) };
             }
         }
 
-        async _put(path, payload) {
-            try {
-                const res = await fetch(`${API}/${path}`, {
-                    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-                });
-                const body = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                    this._render(this._status || {}, body.detail || `HTTP ${res.status}`);
-                    return false;
-                }
-                this._render(body);
-                return true;
-            } catch (e) {
-                this._setText(`error -- ${e.message || e}`);
-                return false;
+        async _post(action) {
+            if (this._busy || this._saving) return;
+            this._busy = true;
+            this._saveError = '';
+            this._epoch += 1;
+            this._syncControls();
+            this._setText(action === 'start' ? 'starting...' : 'stopping...');
+            const { body, error } = await this._request(action, { method: 'POST' });
+            this._busy = false;
+            this._render(body || this._status || {}, error);
+        }
+
+        /* Save one setting. Start waits until it is done, and the controls then show what the server
+         * confirmed: the new value, or on failure the last one it confirmed. */
+        async _save(path, payload) {
+            if (this._busy || this._saving) {
+                this._syncControls(true);
+                return;
             }
+            this._saving = true;
+            this._saveError = '';
+            this._epoch += 1;
+            this._syncControls();
+            const { body, error } = await this._request(path, {
+                method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+            });
+            this._saving = false;
+            this._saveError = error || '';
+            this._render(body || this._status || {});
+            this._syncControls(true);
         }
 
         async _setBind(select) {
-            const previous = this._status ? this._status.bind : 'localhost';
             const value = select.value;
             if (value === 'all' && !window.confirm(
                 'Anyone who can reach this device on the network will be able to listen through the RTL-SDR ' +
                 'and retune it. The SDR Server has no password and no encryption.\n\n' +
                 'Allow connections from the whole local network?')) {
-                select.value = previous;
+                this._syncControls(true);
                 return;
             }
-            if (!(await this._put('bind', { bind: value }))) select.value = previous;
+            await this._save('bind', { bind: value });
+        }
+
+        /* Enable the controls that can be used now and show the last confirmed settings. A control in use
+         * is left alone, unless *restore* says its value was not accepted (or was just confirmed). */
+        _syncControls(restore) {
+            const status = this._status || {};
+            const readOnly = !!window.meshpointReadOnly;
+            const pending = this._busy || this._saving;
+            const busyOwner = !!status.dongle_owner && status.dongle_owner !== 'rtltcp';
+            this._root.querySelector('[data-rt-start]').disabled = readOnly || pending || !!status.running || busyOwner;
+            this._root.querySelector('[data-rt-stop]').disabled = readOnly || pending || !status.running;
+
+            const bind = this._root.querySelector('[data-rt-bind]');
+            const keep = this._root.querySelector('[data-rt-keep]');
+            bind.disabled = readOnly || pending || !!status.running;
+            keep.disabled = readOnly || pending;
+            if (pending) return;                      // keep showing the choice being saved
+            if (restore || document.activeElement !== bind) bind.value = status.bind || 'localhost';
+            if (restore || document.activeElement !== keep) keep.checked = !!status.keep_running;
         }
 
         _setText(text) {
@@ -255,21 +281,13 @@
             else if (status.last_error) text = `stopped -- ${status.last_error}`;
             this._setText(text);
 
-            const readOnly = !!window.meshpointReadOnly;
-            this._root.querySelector('[data-rt-start]').disabled = readOnly || !!status.running || !!busyOwner;
-            this._root.querySelector('[data-rt-stop]').disabled = readOnly || !status.running;
-
+            this._syncControls();
             const bind = this._root.querySelector('[data-rt-bind]');
-            if (status.bind && document.activeElement !== bind) bind.value = status.bind;
-            bind.disabled = readOnly || !!status.running;
             bind.title = status.running ? 'Stop the server to change who can connect' : '';
             const tsOption = bind.querySelector('option[value="tailscale"]');
             tsOption.textContent = status.tailscale_address
                 ? `${BIND_LABELS.tailscale} (${status.tailscale_address})`
                 : `${BIND_LABELS.tailscale} (Tailscale is not running)`;
-
-            const keep = this._root.querySelector('[data-rt-keep]');
-            if (document.activeElement !== keep) keep.checked = !!status.keep_running;
 
             const dongle = status.dongle || {};
             const dongleEl = this._root.querySelector('[data-rt-dongle]');
@@ -281,6 +299,9 @@
 
             const warning = this._root.querySelector('[data-rt-warning]');
             const warnings = [];
+            if (this._saveError) {
+                warnings.push(`Setting not saved: ${this._saveError}. The controls show the last saved values.`);
+            }
             if (status.bind === 'all') {
                 warnings.push('Open to the local network: anyone who can reach this device can listen and retune. ' +
                     'The SDR Server has no password and no encryption.');

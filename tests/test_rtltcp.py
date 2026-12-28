@@ -361,11 +361,12 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
                 await listener.start()
         self.assertIsNone(sdr_registry.current_owner())
 
-    async def cancel_start_when(self, listener, ready, cancels=1):
-        """Start *listener*, cancel once ready() is true, and check that everything was given back."""
+    async def cancel_start_when(self, listener, ready, cancels=1, launched=None):
+        """Start *listener*, cancel once ready() is true, and check that everything was given back.
+        launched() is the rtl_tcp process, for a moment when the listener has already let go of it."""
         start = asyncio.create_task(listener.start())
         self.assertTrue(await self.wait_for(ready))
-        proc = listener._proc
+        proc = launched() if launched else listener._proc
         self.assertEqual(sdr_registry.current_owner(), "rtltcp")
         for _ in range(cancels):
             start.cancel()
@@ -399,6 +400,77 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(relay.IqRelay, "start", hang), mock.patch.object(lmod, "_TERM_GRACE_SECS", 0.3):
             await self.cancel_start_when(listener, connecting.is_set)
 
+    async def test_cancel_during_retry_cleanup_prevents_another_attempt(self):
+        """The cleanup of a failed attempt finishes, then the cancellation stops the start."""
+        listener = RtlTcpListener(port=self.port)
+        cleaning, attempts = asyncio.Event(), []
+        launch, clean = listener._start_locked, listener._stop_locked_no_release
+
+        async def counted_launch():
+            await launch()
+            attempts.append(listener._proc)
+
+        async def signalled_clean():
+            cleaning.set()
+            await asyncio.sleep(0.3)             # so the cancellation arrives during this cleanup
+            await clean()
+
+        async def first_attempt_fails():
+            return len(attempts) > 1             # a second attempt would succeed and start serving
+        with mock.patch.object(listener, "_start_locked", counted_launch), \
+                mock.patch.object(listener, "_stop_locked_no_release", signalled_clean), \
+                mock.patch.object(listener, "_wait_listening", first_attempt_fails), \
+                mock.patch.object(lmod, "_DEVICE_SETTLE_SECS", 0.01), \
+                mock.patch.object(lmod, "_TERM_GRACE_SECS", 0.3):
+            await self.cancel_start_when(listener, cleaning.is_set, launched=lambda: attempts[0])
+        self.assertEqual(len(attempts), 1)
+
+    async def automatic_stop_with_keep_running_switched_on(self, listener, trigger):
+        """Run *trigger* to start an automatic stop, switch Keep running on part way through it, and check
+        that the stop still finishes."""
+        closing, resume = asyncio.Event(), asyncio.Event()
+        close = listener._relay.close
+
+        async def slow_close():
+            closing.set()
+            await resume.wait()
+            await close()
+        proc = listener._proc
+        with mock.patch.object(listener._relay, "close", slow_close), \
+                mock.patch.object(lmod, "_TERM_GRACE_SECS", 0.3):
+            trigger()
+            self.assertTrue(await self.wait_for(closing.is_set))
+            listener.set_keep_running(True)
+            self.assertTrue(listener.busy)
+            with self.assertRaises(ValueError):          # exposure stays frozen during an automatic stop too
+                listener.set_bind("all")
+            await asyncio.sleep(0.05)
+            resume.set()
+            self.assertTrue(await self.wait_for(lambda: not listener.busy))
+        self.assertIsNotNone(proc.returncode, "rtl_tcp is still running")
+        self.assertFalse(listener.running)
+        self.assertIsNone(listener._relay)
+        self.assertTrue(listener.status()["keep_running"])
+        self.assertTrue(await self.wait_for(
+            lambda: asyncio.all_tasks() == {asyncio.current_task()}))
+        sdr_registry.claim("rtl433")                     # another receiver can have the dongle now
+
+    async def test_keep_running_during_an_idle_stop_does_not_cut_it_short(self):
+        with mock.patch.object(lmod, "_IDLE_CHECK_SECS", 0.05):
+            listener = RtlTcpListener(port=self.port)
+            await listener.start()
+
+            def go_idle():
+                listener._last_poll_at = listener._last_client_at = time.monotonic() - lmod._IDLE_STOP_SECS - 1
+            await self.automatic_stop_with_keep_running_switched_on(listener, go_idle)
+
+    async def test_keep_running_during_a_stop_after_rtl_tcp_exits(self):
+        listener = RtlTcpListener(port=self.port)
+        await listener.start()
+        pid = listener._proc.pid
+        await self.automatic_stop_with_keep_running_switched_on(
+            listener, lambda: os.killpg(os.getpgid(pid), 9))
+
     async def test_unexpected_exit_releases_the_dongle(self):
         listener = RtlTcpListener(port=self.port)
         await listener.start()
@@ -422,7 +494,8 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):                           # repeated cancels must not cut cleanup short
                 stop.cancel()
                 await asyncio.sleep(0.05)
-            await stop                                   # stop runs to completion despite the cancels
+            with self.assertRaises(asyncio.CancelledError):
+                await stop                               # raised only once the stop is complete
         self.assertIsNotNone(proc.returncode, "rtl_tcp is still running")
         self.assertFalse(listener.running)
         self.assertIsNone(sdr_registry.current_owner())
@@ -696,6 +769,15 @@ class BindRouteTests(unittest.TestCase):
                     self.assertEqual(client.put("/api/rtltcp/bind", headers=admin, json={"bind": "all"}).status_code, 409)
                     listener._transitioning = False
                     self.assertEqual(listener.bind, "tailscale")
+
+                    # a failed save changes nothing: the status still reports the saved values
+                    with mock.patch("src.config.save_section_to_yaml", side_effect=PermissionError("read-only")):
+                        res = client.put("/api/rtltcp/bind", headers=admin, json={"bind": "all"})
+                        self.assertEqual((res.status_code, res.json()["detail"]), (403, "read-only"))
+                        res = client.put("/api/rtltcp/keep-running", headers=admin, json={"keep_running": True})
+                        self.assertEqual(res.status_code, 403)
+                    body = client.get("/api/rtltcp/status", headers=admin).json()
+                    self.assertEqual((body["bind"], body["keep_running"]), ("tailscale", False))
 
                     self.assertEqual(client.post("/api/rtltcp/start", headers=viewer).status_code, 403)
                     self.assertEqual(client.post("/api/rtltcp/stop").status_code, 401)

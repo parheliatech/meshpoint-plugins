@@ -59,17 +59,23 @@ _ERROR_RE = re.compile(r"failed|error|cannot|could not|invalid|no supported|usb_
 
 
 async def _finish(cleanup) -> None:
-    """Run the *cleanup* coroutine to its end, even if the calling task is cancelled again meanwhile."""
+    """Run the *cleanup* coroutine to its end, even if the calling task is cancelled meanwhile.
+
+    A cancellation that arrives during the cleanup is raised once the cleanup is done, so the caller
+    still stops: a cancelled start must not go on to its next attempt."""
     task = asyncio.ensure_future(cleanup)
+    interrupted = False
     while not task.done():
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            continue
+            interrupted = interrupted or not task.cancelled()
         except Exception:
             break
     if not task.cancelled() and task.exception() is not None:
         logger.error("rtltcp cleanup failed", exc_info=task.exception())
+    if interrupted:
+        raise asyncio.CancelledError
 
 
 class RtlTcpListener:
@@ -90,6 +96,7 @@ class RtlTcpListener:
         self._stdout_task: Optional[asyncio.Task] = None
         self._exit_task: Optional[asyncio.Task] = None
         self._idle_task: Optional[asyncio.Task] = None
+        self._loss_task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
         self._transitioning = False       # a start or stop is in progress: exposure must not change
         self._last_error = ""
@@ -202,9 +209,12 @@ class RtlTcpListener:
         return {"dongle": self.dongle_info(), "tailscale_address": netinfo.tailscale_ipv4()}
 
     def set_keep_running(self, value: bool) -> None:
-        """Switch keep-running on/off, effective immediately. Call from the event loop."""
+        """Switch keep-running on/off, effective immediately. Call from the event loop.
+
+        During a start the new value is picked up when the start finishes. A stop already under way,
+        including an idle stop, still runs to its end."""
         self._keep_running = bool(value)
-        if not self.running:
+        if not self.running or self._transitioning:
             return
         if self._keep_running:
             if self._idle_task is not None:
@@ -310,13 +320,21 @@ class RtlTcpListener:
 
     async def stop(self) -> None:
         async with self._lock:
-            self._transitioning = True
-            try:
-                # Run to the end even if this task is cancelled again: a half-done stop could leave
-                # rtl_tcp alive while a later stop releases the dongle reservation out from under it.
-                await _finish(self._stop_locked())
-            finally:
-                self._transitioning = False
+            await self._stop_to_the_end()
+
+    async def _stop_to_the_end(self) -> None:
+        """Stop and release the dongle; the lock must be held. Every stop goes through here, explicit or
+        automatic. It runs to the end even if this task is cancelled: a half-done stop could leave rtl_tcp
+        alive while a later stop releases the dongle reservation out from under it."""
+        current = asyncio.current_task()
+        for attr in ("_exit_task", "_idle_task"):
+            if getattr(self, attr) is current:      # an automatic stop: the cleanup must not cancel its caller
+                setattr(self, attr, None)
+        self._transitioning = True
+        try:
+            await _finish(self._stop_locked())
+        finally:
+            self._transitioning = False
 
     @staticmethod
     def _free_port() -> int:
@@ -340,13 +358,14 @@ class RtlTcpListener:
         """The relay lost rtl_tcp (it died or closed the connection): stop and release the dongle."""
         self._last_error = reason
         logger.warning("rtltcp: %s", reason)
+        proc = self._proc
 
         async def stop_after_loss():
             async with self._lock:
-                if self._proc is not None:
-                    await self._stop_locked()
+                if proc is not None and self._proc is proc:    # not a server started since
+                    await self._stop_to_the_end()
 
-        asyncio.get_running_loop().create_task(stop_after_loss())
+        self._loss_task = asyncio.get_running_loop().create_task(stop_after_loss())
 
     async def _start_locked(self) -> None:
         self._internal_port = self._free_port()
@@ -458,7 +477,7 @@ class RtlTcpListener:
             logger.warning("rtltcp ended: %s", self._last_error)
             async with self._lock:
                 if self._proc is proc:
-                    await self._stop_locked()
+                    await self._stop_to_the_end()
 
     async def _idle_watchdog(self) -> None:
         """Stop when no client has been connected and nobody has watched the tab for a while."""
@@ -470,7 +489,7 @@ class RtlTcpListener:
                 if idle >= _IDLE_STOP_SECS:
                     logger.info("rtltcp idle for %.0f s with no client -- stopping", idle)
                     async with self._lock:
-                        await self._stop_locked()
+                        await self._stop_to_the_end()
                     return
         except asyncio.CancelledError:
             return
